@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:video_player/video_player.dart';
 
 import '../models/story_item.dart';
@@ -69,7 +70,17 @@ class StoryVideoContent extends StatefulWidget {
   State<StoryVideoContent> createState() => _StoryVideoContentState();
 }
 
-class _StoryVideoContentState extends State<StoryVideoContent> {
+class _StoryVideoContentState extends State<StoryVideoContent>
+    with SingleTickerProviderStateMixin {
+  /// Upper bound for how far progress is extrapolated past the last reported
+  /// position. `video_player` polls position roughly every 500ms, so this
+  /// covers one poll interval while preventing runaway progress on stalls.
+  static const Duration _maxExtrapolation = Duration(milliseconds: 600);
+
+  /// When the reported position lags slightly behind what is already shown,
+  /// hold the displayed value instead of jumping backwards.
+  static const Duration _backwardTolerance = Duration(milliseconds: 750);
+
   VideoPlayerController? _controller;
   Object? _error;
   bool _initialized = false;
@@ -81,17 +92,26 @@ class _StoryVideoContentState extends State<StoryVideoContent> {
   // controller, before the async seek-to-zero lands) can't fire a false end.
   bool _hasPlayed = false;
 
+  // Smooth progress: the player only reports position a few times per second,
+  // which makes the bar jump on short videos. A per-frame ticker extrapolates
+  // from the last reported position ([_anchor]) using elapsed wall time.
+  late final Ticker _progressTicker;
+  final Stopwatch _sinceAnchor = Stopwatch();
+  Duration _anchor = Duration.zero;
+  Duration _displayed = Duration.zero;
+
   @override
   void initState() {
     super.initState();
+    _progressTicker = createTicker(_onProgressFrame);
     _setup();
   }
 
   /// Pool key for reusable controllers. Only network videos are pooled.
   String? get _poolKey =>
       widget.item.source == StorySource.network && widget.item.url.isNotEmpty
-          ? widget.item.url
-          : null;
+      ? widget.item.url
+      : null;
 
   void _setup() {
     // Reuse an already-initialized controller from the pool when available so
@@ -113,6 +133,7 @@ class _StoryVideoContentState extends State<StoryVideoContent> {
     _initialized = true;
     _completed = false;
     _hasPlayed = false;
+    _resetProgress();
     controller.addListener(_onTick);
     controller.setVolume(widget.isMuted ? 0 : 1);
     controller.seekTo(Duration.zero);
@@ -188,13 +209,20 @@ class _StoryVideoContentState extends State<StoryVideoContent> {
 
     if (value.isPlaying) _hasPlayed = true;
 
-    final total = value.duration.inMilliseconds;
-    if (total > 0) {
-      final progress = value.position.inMilliseconds / total;
-      widget.onProgress(progress.clamp(0.0, 1.0));
+    if (value.duration > Duration.zero) {
+      final actual = value.position;
+      final lag = _displayed - actual;
+      _anchor = lag > Duration.zero && lag < _backwardTolerance
+          ? _displayed
+          : actual;
+      _sinceAnchor
+        ..reset()
+        ..start();
+      _emitProgress(_anchor, value.duration);
     }
 
-    final reachedEnd = _hasPlayed &&
+    final reachedEnd =
+        _hasPlayed &&
         value.position >= value.duration &&
         value.duration > Duration.zero &&
         !value.isPlaying;
@@ -202,6 +230,45 @@ class _StoryVideoContentState extends State<StoryVideoContent> {
       _completed = true;
       widget.onCompleted();
     }
+
+    _syncProgressTicker(value);
+  }
+
+  void _onProgressFrame(Duration _) {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+    final value = controller.value;
+    if (!value.isPlaying || value.isBuffering || _completed) return;
+    if (value.duration <= Duration.zero) return;
+
+    var elapsed = _sinceAnchor.elapsed;
+    if (elapsed > _maxExtrapolation) elapsed = _maxExtrapolation;
+    final estimate = _anchor + elapsed * value.playbackSpeed;
+    if (estimate <= _displayed) return;
+    _emitProgress(estimate, value.duration);
+  }
+
+  void _emitProgress(Duration position, Duration total) {
+    _displayed = position > total ? total : position;
+    final progress = _displayed.inMicroseconds / total.inMicroseconds;
+    widget.onProgress(progress.clamp(0.0, 1.0));
+  }
+
+  void _syncProgressTicker(VideoPlayerValue value) {
+    final shouldRun = value.isPlaying && !value.isBuffering && !_completed;
+    if (shouldRun && !_progressTicker.isActive) {
+      _progressTicker.start();
+    } else if (!shouldRun && _progressTicker.isActive) {
+      _progressTicker.stop();
+    }
+  }
+
+  void _resetProgress() {
+    _anchor = Duration.zero;
+    _displayed = Duration.zero;
+    _sinceAnchor
+      ..stop()
+      ..reset();
   }
 
   @override
@@ -215,6 +282,7 @@ class _StoryVideoContentState extends State<StoryVideoContent> {
     if (widget.restartToken != oldWidget.restartToken) {
       _completed = false;
       _hasPlayed = false;
+      _resetProgress();
       controller.seekTo(Duration.zero);
       // Release the buffering pause the parent set on restart.
       widget.onBuffering(false);
@@ -241,6 +309,8 @@ class _StoryVideoContentState extends State<StoryVideoContent> {
 
   @override
   void dispose() {
+    _progressTicker.dispose();
+    _sinceAnchor.stop();
     final controller = _controller;
     controller?.removeListener(_onTick);
     final poolKey = _poolKey;
@@ -263,8 +333,11 @@ class _StoryVideoContentState extends State<StoryVideoContent> {
           const ColoredBox(
             color: Colors.black,
             child: Center(
-              child: Icon(Icons.videocam_off_outlined,
-                  color: Colors.white54, size: 48),
+              child: Icon(
+                Icons.videocam_off_outlined,
+                color: Colors.white54,
+                size: 48,
+              ),
             ),
           );
     }
